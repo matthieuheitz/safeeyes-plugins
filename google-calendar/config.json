@@ -1,0 +1,35 @@
+{
+    "meta": {
+        "name": "Google Calendar",
+        "description": "Show your next Google Calendar event on break screen",
+        "version": "0.0.1"
+    },
+    "dependencies": {
+        "python_modules": ["google.auth", "google.oauth2", "googleapiclient"],
+        "shell_commands": [],
+        "operating_systems": [],
+        "desktop_environments": [],
+        "resources": []
+    },
+    "settings": [
+        {
+            "id": "credentials_path",
+            "label": "Path to OAuth Credentials File",
+            "type": "TEXT",
+            "default": "~/.config/safeeyes/google-calendar-credentials.json"
+        },
+        {
+            "id": "calendar_id",
+            "label": "Calendar ID (leave empty for primary calendar)",
+            "type": "TEXT",
+            "default": "primary"
+        },
+        {
+            "id": "time_zone",
+            "label": "Time Zone",
+            "type": "TEXT",
+            "default": "UTC"
+        }
+    ],
+    "break_override_allowed": false
+}
