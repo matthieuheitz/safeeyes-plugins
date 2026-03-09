@@ -19,16 +19,10 @@
             "default": "~/.config/safeeyes/google-calendar-credentials.json"
         },
         {
-            "id": "calendar_id",
-            "label": "Calendar ID (leave empty for primary calendar)",
-            "type": "TEXT",
-            "default": "primary"
-        },
-        {
-            "id": "time_zone",
-            "label": "Time Zone",
-            "type": "TEXT",
-            "default": "UTC"
+            "id": "only_selected_calendars",
+            "label": "Only show events from selected/visible calendars",
+            "type": "BOOL",
+            "default": true
         }
     ],
     "break_override_allowed": false

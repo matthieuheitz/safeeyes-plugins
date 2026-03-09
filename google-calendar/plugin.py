@@ -1,9 +1,3 @@
-#!/usr/bin/env python
-# Safe Eyes is a utility to remind you to take break frequently
-# to protect your eyes from eye strain.
-
-# Copyright (C) 2017  Gobinath
-
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
@@ -25,6 +19,8 @@ import os
 from datetime import datetime, timedelta
 from typing import Optional
 
+from gi.repository import GLib
+
 # Google API imports (optional at import time; handled at runtime)
 try:
     from google.auth.transport.requests import Request
@@ -45,9 +41,9 @@ except Exception:
     HttpError = None
 
 service = None
-calendar_id = None
 time_zone = None
-next_event = None
+only_selected_calendars = True
+today_events = []
 event_error = None
 
 # OAuth scopes and token filename
@@ -61,12 +57,11 @@ def init(ctx, safeeyes_config, plugin_config):
     """
     logging.debug('Initialize Google Calendar plugin')
     global service
-    global calendar_id
     global time_zone
+    global only_selected_calendars
     
     credentials_path = plugin_config.get('credentials_path', '')
-    calendar_id = plugin_config.get('calendar_id', 'primary')
-    time_zone = plugin_config.get('time_zone', 'UTC')
+    only_selected_calendars = plugin_config.get('only_selected_calendars', True)
     
     # Expand ~ to home directory
     if credentials_path:
@@ -94,6 +89,14 @@ def init(ctx, safeeyes_config, plugin_config):
                 )
                 service = build('calendar', 'v3', credentials=creds)
                 logging.info('Google Calendar service initialized (service account)')
+                # Fetch timezone from primary calendar
+                try:
+                    primary_calendar = service.calendars().get(calendarId='primary').execute()
+                    time_zone = primary_calendar.get('timeZone', 'UTC')
+                    logging.info(f'Using timezone: {time_zone}')
+                except Exception as e:
+                    logging.warning(f'Could not fetch calendar timezone: {e}')
+                    time_zone = 'UTC'
                 return
             except Exception as e:
                 logging.error('Failed to initialize service account credentials: %s', e)
@@ -129,6 +132,14 @@ def init(ctx, safeeyes_config, plugin_config):
 
         service = build('calendar', 'v3', credentials=creds)
         logging.info('Google Calendar service initialized (user OAuth)')
+        # Fetch timezone from primary calendar
+        try:
+            primary_calendar = service.calendars().get(calendarId='primary').execute()
+            time_zone = primary_calendar.get('timeZone', 'UTC')
+            logging.info(f'Using timezone: {time_zone}')
+        except Exception as e:
+            logging.warning(f'Could not fetch calendar timezone: {e}')
+            time_zone = 'UTC'
     except Exception as e:
         logging.error('Failed to initialize Google Calendar service: %s', e)
         service = None
@@ -138,111 +149,168 @@ def get_widget_title(break_obj):
     """
     Return the widget title.
     """
-    global next_event
-    next_event = _get_next_event()
+    global today_events
+    today_events = _get_today_events()
     
-    if next_event:
-        return 'Next Event'
+    if today_events:
+        return f"Upcoming Today ({len(today_events)})"
     return None
 
 
 def get_widget_content(break_obj):
     """
-    Return the next event details.
+    Return all today's event details.
     """
-    if next_event:
-        return _format_event(next_event)
+    if today_events:
+        return _format_events(today_events)
     return None
 
 
-def _get_next_event() -> Optional[dict]:
+def _get_today_events() -> list:
     """
-    Fetch the next event from Google Calendar.
+    Fetch remaining events from today (from now until end of day) across all calendars.
     """
     global service
     global event_error
+    global only_selected_calendars
+    global time_zone
     
     if not service:
         event_error = 'Calendar service not initialized'
-        return None
+        return []
     
     try:
-        # Get current time
-        now = datetime.utcnow().isoformat() + 'Z'
+        # Get list of all calendars
+        calendar_list = service.calendarList().list().execute()
+        calendars = calendar_list.get('items', [])
         
-        # Query for the next 1 event
-        events_result = service.events().list(
-            calendarId=calendar_id,
-            timeMin=now,
-            maxResults=1,
-            singleEvents=True,
-            orderBy='startTime',
-            timeZone=time_zone
-        ).execute()
+        if not calendars:
+            event_error = 'No calendars found'
+            return []
         
-        events = events_result.get('items', [])
+        # Get current time in the calendar's timezone using zoneinfo (Python 3.9+)
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(time_zone or 'UTC')
         
-        if events:
-            event = events[0]
-            event_error = None
-            return event
-        else:
-            event_error = 'No upcoming events'
-            return None
+        # Get current time in the user's timezone
+        now_local = datetime.now(tz)
+        
+        # End of today in the user's timezone
+        today_end_local = now_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+        
+        # Convert to UTC for the API call (which expects UTC)
+        time_min = now_local.astimezone(ZoneInfo('UTC')).isoformat()
+        time_max = today_end_local.astimezone(ZoneInfo('UTC')).isoformat()
+        
+        all_events = []
+        
+        # Fetch events from each calendar
+        for calendar in calendars:
+            cal_id = calendar['id']
+            
+            # Check if we should filter by selected/visible calendars
+            if only_selected_calendars:
+                # The 'selected' field indicates if the calendar is checked in the sidebar
+                if not calendar.get('selected', False):
+                    logging.debug(f'Skipping unselected calendar: {calendar.get("summary", cal_id)}')
+                    continue
+            
+            try:
+                events_result = service.events().list(
+                    calendarId=cal_id,
+                    timeMin=time_min,
+                    timeMax=time_max,
+                    singleEvents=True,
+                    orderBy='startTime',
+                    timeZone=time_zone
+                ).execute()
+                
+                events = events_result.get('items', [])
+                
+                # Add calendar info to each event for display
+                for event in events:
+                    event['_calendar_name'] = calendar.get('summary', 'Unknown Calendar')
+                    event['_calendar_color'] = calendar.get('backgroundColor', '#000000')
+                
+                all_events.extend(events)
+                
+            except HttpError as error:
+                logging.warning(f'Error fetching events from calendar {cal_id}: {error}')
+                continue
+        
+        # Sort all events by start time
+        all_events.sort(key=lambda e: e.get('start', {}).get('dateTime', e.get('start', {}).get('date', '')))
+        
+        event_error = None
+        return all_events
             
     except HttpError as error:
         event_error = f'Calendar API error: {error}'
         logging.error(event_error)
-        return None
+        return []
     except RefreshError as error:
         event_error = f'Authentication error: {error}'
         logging.error(event_error)
-        return None
+        return []
     except Exception as e:
-        event_error = f'Error fetching calendar: {e}'
+        event_error = f'Error fetching calendars: {e}'
         logging.error(event_error)
-        return None
+        return []
 
 
-def _format_event(event: dict) -> str:
+def _format_events(events: list) -> str:
     """
-    Format event details for display.
+    Format multiple events for display.
     """
     try:
-        title = event.get('summary', 'No Title')
+        formatted_lines = []
         
-        # Parse start time
-        start = event.get('start', {})
-        if 'dateTime' in start:
-            start_time = datetime.fromisoformat(start['dateTime'].replace('Z', '+00:00'))
-            start_str = start_time.strftime('%H:%M')
-        elif 'date' in start:
-            # All-day event
-            start_str = 'All Day'
-        else:
-            start_str = 'Unknown'
+        for event in events:
+            title = event.get('summary', 'No Title')
+            calendar_name = event.get('_calendar_name', '')
+            
+            # Parse start time
+            start = event.get('start', {})
+            if 'dateTime' in start:
+                start_time = datetime.fromisoformat(start['dateTime'].replace('Z', '+00:00'))
+                start_str = start_time.strftime('%H:%M')
+            elif 'date' in start:
+                # All-day event
+                start_str = 'All Day'
+            else:
+                start_str = 'Unknown'
+            
+            # Parse end time
+            end = event.get('end', {})
+            if 'dateTime' in end:
+                end_time = datetime.fromisoformat(end['dateTime'].replace('Z', '+00:00'))
+                end_str = end_time.strftime('%H:%M')
+            elif 'date' in end:
+                end_str = ''
+            else:
+                end_str = ''
+            
+            # Get location if available
+            location = event.get('location', '')
+            
+            # Format the event
+            if start_str == 'All Day':
+                time_info = '🕐 All Day'
+            else:
+                time_info = f'🕐 {start_str} - {end_str}' if end_str else f'🕐 {start_str}'
+            
+            event_line = f'• {title} ({calendar_name})\n  {time_info}'
+            
+            if location:
+                event_line += f'\n  📍 {location}'
+            
+            formatted_lines.append(event_line)
         
-        # Parse end time
-        end = event.get('end', {})
-        if 'dateTime' in end:
-            end_time = datetime.fromisoformat(end['dateTime'].replace('Z', '+00:00'))
-            end_str = end_time.strftime('%H:%M')
-        elif 'date' in end:
-            end_str = 'All Day'
-        else:
-            end_str = 'Unknown'
-        
-        # Get location if available
-        location = event.get('location', '')
-        
-        # Format the output
-        time_info = f'{start_str} - {end_str}'
-        
-        if location:
-            return f'{title}\n{time_info}\n📍 {location}'
-        else:
-            return f'{title}\n{time_info}'
+        # This GLib function is one that might be useful to put directly in
+        # plugin_manager.py:get_break_screen_widgets(), around the 'content' variable.
+        # This way, not every plugin has to do that individually.
+        return GLib.markup_escape_text('\n\n'.join(formatted_lines))
             
     except Exception as e:
-        logging.error(f'Error formatting event: {e}')
-        return 'Error displaying event'
+        logging.error(f'Error formatting events: {e}')
+        return 'Error displaying events'
